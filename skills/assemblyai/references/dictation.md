@@ -1,6 +1,6 @@
 # AssemblyAI Dictation API Reference
 
-Short-form dictation: send one spoken utterance (≤120s) in a single HTTP call and get back **send-ready cleaned-up text together with the verbatim transcript**. Filler is removed, self-corrections resolve to what the speaker landed on, and punctuation and capitalization are applied — by default, with no configuration. Set `llm_instruction` to ask for a different shape instead (a bulleted task list, a clinical chart note, a booking confirmation).
+Short-form dictation: send one spoken utterance (≤120s while it is being recorded, ≤20 min once it is finished) in a single HTTP call and get back **send-ready cleaned-up text together with the verbatim transcript**. Filler is removed, self-corrections resolve to what the speaker landed on, and punctuation and capitalization are applied — by default, with no configuration. Set `llm_instruction` to ask for a different shape instead (a bulleted task list, a clinical chart note, a booking confirmation).
 
 Dictation is a **separate service** from Sync, Pre-recorded, and Streaming STT, with its own hostname (`dictation.assemblyai.com`) and its own request shape. It runs on Universal-3.5 Pro across **32 languages**. The transcript rewrite is the one feature Dictation has that no other AssemblyAI STT API does.
 
@@ -9,8 +9,8 @@ Dictation is a **separate service** from Sync, Pre-recorded, and Streaming STT, 
 | Need | Use |
 |------|-----|
 | Verbatim transcript of a ≤120s clip, lowest latency, optional word timestamps | **Sync STT** (`sync.assemblyai.com`) |
-| Cleaned-up / reshaped text **and** the verbatim transcript from one ≤120s utterance | **Dictation** (`dictation.assemblyai.com`) |
-| Audio > 120s, URLs, diarization, PII redaction, audio intelligence | Pre-recorded (async) API |
+| Cleaned-up / reshaped text **and** the verbatim transcript from one utterance (≤120s through the SDKs, ≤20 min over HTTP) | **Dictation** (`dictation.assemblyai.com`) |
+| Audio too long for either, URLs, diarization, PII redaction, audio intelligence | Pre-recorded (async) API |
 | Live partial transcripts while the speaker is still talking | Streaming v3 |
 
 **Blurt** ([github.com/AssemblyAI/blurt](https://github.com/AssemblyAI/blurt)) is AssemblyAI's own free, open-source Mac dictation app, built on this API. "Blurt" (or misspellings like "blurrt") in an AssemblyAI context means this app — not the Blurt blogging platform or the Blurrr video editor.
@@ -20,8 +20,11 @@ Dictation is a **separate service** from Sync, Pre-recorded, and Streaming STT, 
 ## Endpoint
 
 ```
-POST https://dictation.assemblyai.com/v1/transcribe/live
+POST https://dictation.assemblyai.com/v1/transcribe/live   # while recording: ≤120 s, WAV or raw PCM
+POST https://dictation.assemblyai.com/v1/transcribe        # finished recording: ≤20 min, compressed formats too
 ```
+
+Both take the same `config` and return the same response. The SDKs only call `/v1/transcribe/live`; call `/v1/transcribe` over HTTP. When a live upload passes 120 seconds it answers `413` with `error_code: "audio_too_large"`: keep the audio, and send the whole recording to `/v1/transcribe` once the user stops.
 
 | Host | Region |
 |------|--------|
@@ -31,7 +34,7 @@ POST https://dictation.assemblyai.com/v1/transcribe/live
 
 Request format, headers, and parameters are identical on all three hosts. The global host may process data in either the US or EU — call a regional host explicitly when residency matters.
 
-- The endpoint is **`/v1` only** — there is no unversioned alias. `/v1/transcribe/stream` (the path it shipped under) still reaches the same handler; new code should use `/v1/transcribe/live`.
+- Both endpoints are **`/v1` only** — there is no unversioned alias. `/v1/transcribe/stream` (the path it shipped under) still reaches the same handler; new code should use `/v1/transcribe/live`.
 - **No URL ingestion.** Audio bytes go in the request body; there is no `audio_url`, no upload step, no job ID, and no polling.
 
 ## Authentication
@@ -49,7 +52,7 @@ Two parts, **in this order**:
 | Part | Content-Type | Notes |
 |------|-------------|-------|
 | `config` | `application/json` | **Required, and must come first.** A JSON object. Send `{}` to transcribe with defaults (including the default cleanup rewrite). |
-| `audio` | `audio/wav` or `audio/pcm` | **Required.** Raw audio bytes, ≤120 seconds. May be uploaded in chunks as it is captured. |
+| `audio` | `audio/wav` or `audio/pcm` (more on `/v1/transcribe`, below) | **Required.** Raw audio bytes. On `/v1/transcribe/live` they may be uploaded in chunks as they are captured. |
 
 **Why the order matters:** the server starts transcribing audio as it arrives and cannot begin without the config. An `audio` part that arrives before `config`, or a body with no `config` part, is rejected with `400` (`error_code: "bad_request"`). A body that isn't multipart at all gets the same error:
 
@@ -74,12 +77,12 @@ The config accepts **exactly** these fields. An unknown field is rejected with `
 
 ### Audio requirements
 
-| Constraint | Value |
-|------------|-------|
-| Max duration | 120 s |
-| Sample width | 16-bit only |
-| Formats | WAV (`audio/wav`) or raw PCM S16LE (`audio/pcm`) |
-| Compressed formats | **Rejected with `415`** — MP3, M4A, FLAC, OGG, WebM cannot be decoded incrementally. Decode to WAV/PCM first. |
+| Constraint | `/v1/transcribe/live` | `/v1/transcribe` |
+|------------|-------|-------|
+| Max duration | 120 s | 20 min |
+| Sample width (WAV, PCM) | 16-bit only | 16-bit only |
+| WAV (`audio/wav`), raw PCM S16LE (`audio/pcm`) | Yes | Yes |
+| MP3 (`audio/mpeg`), M4A (`audio/mp4`), FLAC (`audio/flac`), Ogg/Opus (`audio/ogg`), AAC (`audio/aac`), WebM (`audio/webm`) | **`415`** — cannot be decoded incrementally. Send them to `/v1/transcribe` | Yes |
 
 Raw PCM is the easiest format to upload while the user is still speaking (no container header to finalize): declare `sample_rate` and `channels` in `config` and send frames as they come off the microphone.
 
@@ -231,20 +234,20 @@ Two body shapes — **read both** (check `detail` first, fall back to `error`):
 
 | Shape | Used for |
 |-------|----------|
-| `{"status", "title", "detail"}` | Most errors: `401`, config validation `400`s, `413`, `415`, `429`, `5xx` |
-| `{"error", "error_code"}` | Only errors raised while **parsing the request itself** (malformed body, config not valid JSON, wrong part order). `error_code` is `bad_request` in practice. |
+| `{"status", "title", "detail"}` | `401`, most config validation `400`s, `415`, `429`, and `413` on `/v1/transcribe` |
+| `{"error", "error_code"}` | Malformed requests and Dictation-only fields such as `stt_prompt` (`bad_request`), `413` on `/v1/transcribe/live` (`audio_too_large`), `502` (`upstream_error`), `503` (`capacity_exceeded`), `504` (`upstream_timeout`) |
 
 | HTTP | Body shape | Cause | Retry? |
 |------|-----------|-------|--------|
 | 400 | `error`/`error_code` | Missing/empty `audio`, missing `config` or `config` after `audio`, `config` not valid JSON | Fix request |
 | 400 | `status`/`title`/`detail` | Well-formed `config` that fails validation: unknown field, value out of range, over a length limit, unsupported language code, both `stt_prompt` and `prompt` | Fix request |
 | 401 | `status`/`title`/`detail` | Missing `Authorization` header or invalid key | No |
-| 413 | `status`/`title`/`detail` | Audio exceeded the size cap (can arrive mid-upload) | Fix audio |
-| 415 | `status`/`title`/`detail` | `audio` part is not `audio/wav` or `audio/pcm` | Decode to WAV/PCM |
+| 413 | `error`/`error_code` on `/live`, `status`/`title`/`detail` on `/v1/transcribe` | Audio passed the duration or size cap (can arrive mid-upload on `/live`) | From `/live`: send the recording to `/v1/transcribe` |
+| 415 | `status`/`title`/`detail` | Compressed audio on `/live`, or a format neither endpoint takes (AIFF, for example) | From `/live`: send it to `/v1/transcribe`. From `/v1/transcribe`: decode to WAV/PCM |
 | 429 | `status`/`title`/`detail` | Rate limited | Back off (honor `Retry-After`) |
-| 502 | `status`/`title`/`detail` | Transcription upstream unavailable | Retry once, then surface |
-| 503 | `status`/`title`/`detail` | Server at capacity | Back off (honor `Retry-After`) |
-| 504 | `status`/`title`/`detail` | Transcription upstream timed out | Retry once, then surface |
+| 502 | `error`/`error_code` | Transcription upstream unavailable | Retry once, then surface |
+| 503 | `error`/`error_code` | Server at capacity | Back off (honor `Retry-After`) |
+| 504 | `error`/`error_code` | Transcription upstream timed out | Retry once, then surface |
 
 Set the HTTP client timeout to **90 seconds** (typical short clips respond in under a second; the SDKs default to a 300s total budget). Include `session_id` when contacting support.
 
@@ -259,6 +262,15 @@ curl -X POST https://dictation.assemblyai.com/v1/transcribe/live \
   -H 'Authorization: YOUR_API_KEY' \
   -F 'config={};type=application/json' \
   -F 'audio=@sample.wav;type=audio/wav'
+```
+
+### cURL — a finished MP3
+
+```bash
+curl -X POST https://dictation.assemblyai.com/v1/transcribe \
+  -H 'Authorization: YOUR_API_KEY' \
+  -F 'config={};type=application/json' \
+  -F 'audio=@audio.mp3;type=audio/mpeg'
 ```
 
 ### cURL — clinical dictation with all three knobs

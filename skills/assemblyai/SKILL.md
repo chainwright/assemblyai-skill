@@ -23,7 +23,7 @@ No API key yet? Send the developer to https://www.assemblyai.com/dashboard/signu
 |---------|----|----|
 | REST API (async) | `https://api.assemblyai.com` | `https://api.eu.assemblyai.com` |
 | Sync STT API (≤120s) | `https://sync.assemblyai.com` (global default, routes to nearest; `https://sync.us.assemblyai.com` for US residency) | `https://sync.eu.assemblyai.com` |
-| Dictation API (≤120s, transcript + rewrite) | `https://dictation.assemblyai.com` (global default, routes to nearest; `https://dictation.us.assemblyai.com` for US residency) | `https://dictation.eu.assemblyai.com` |
+| Dictation API (≤120s live, ≤20 min finished; transcript + rewrite) | `https://dictation.assemblyai.com` (global default, routes to nearest; `https://dictation.us.assemblyai.com` for US residency) | `https://dictation.eu.assemblyai.com` |
 | Text-to-Speech API (REST) | `https://tts.us.assemblyai.com` | `https://tts.eu.assemblyai.com` |
 | Text-to-Speech WebSocket | `wss://tts.us.assemblyai.com/v1/ws` | `wss://tts.eu.assemblyai.com/v1/ws` |
 | LLM Gateway | `https://llmgw.us.assemblyai.com/v1` | `https://llmgw.eu.assemblyai.com/v1` |
@@ -163,19 +163,19 @@ curl -X POST https://sync.assemblyai.com/v1/transcribe \
   -F 'audio=@sample.wav;type=audio/wav'
 ```
 
-## Dictation API (short-form dictation, ≤120s, transcript + LLM rewrite)
+## Dictation API (short-form dictation, transcript + LLM rewrite)
 
 A **separate service** (own hostname, own request shape — not Sync, not Pre-recorded, not Streaming) for turning one spoken utterance into **send-ready text plus the verbatim transcript in a single HTTP call**. Cleanup runs **by default**: filler out, self-corrections resolved, punctuation/capitalization applied. Set `llm_instruction` for a different shape (bulleted action items, a clinical chart note, a booking confirmation). Runs on Universal-3.5 Pro across 32 languages. Use it for dictation apps, voice notes, scribes, and "speak a message, send it" flows; use Sync STT when you only want the verbatim transcript.
 
-- **Endpoint:** `POST https://dictation.assemblyai.com/v1/transcribe/live` (`/v1` only — no unversioned alias; `/v1/transcribe/stream` is the legacy path). `dictation.us.` / `dictation.eu.` for data residency
+- **Endpoint:** `POST https://dictation.assemblyai.com/v1/transcribe/live` (`/v1` only — no unversioned alias; `/v1/transcribe/stream` is the legacy path) for audio still being recorded, ≤120s, and what the SDKs call. **Finished recording, ≤20 min, compressed formats included:** `POST https://dictation.assemblyai.com/v1/transcribe` over HTTP, same `config`, same response. `dictation.us.` / `dictation.eu.` for data residency
 - **Auth:** `Authorization: YOUR_API_KEY` (raw key, no Bearer)
-- **Body:** `multipart/form-data`, **`config` part first (required, JSON — send `{}` for defaults), then `audio`** (`audio/wav` or `audio/pcm`, ≤120s, 16-bit). The server transcribes as bytes arrive and can't start without the config, so audio-before-config or a missing config is a `400`. **Compressed formats (MP3/M4A/FLAC/OGG/WebM) → `415`** — decode first
+- **Body:** `multipart/form-data`, **`config` part first (required, JSON — send `{}` for defaults), then `audio`** (`audio/wav` or `audio/pcm`, 16-bit). The server transcribes as bytes arrive and can't start without the config, so audio-before-config or a missing config is a `400`. **Compressed formats (MP3/M4A/FLAC/OGG/WebM) → `415` on `/live`** — send them to `/v1/transcribe`
 - **`config` fields (exactly these; unknown → `400`):** `sample_rate` + `channels` (required for raw PCM, ignored for WAV), `language_codes` (**a list**, default `["en"]`, 32 codes), `stt_prompt` (≤6000 chars, contextual *description* of the audio; alias `prompt` — send one, not both), `keyterms_prompt` (≤100 terms / 8000 chars; aliases `keyterms`/`word_boost` accepted — send only one), `llm_instruction` (≤2048 chars, plain-English rewrite task — **replaces** the default cleanup; omit/`null` keeps it). No `model`, `timestamps`, `conversation_context`, `speaker_labels`, `redact_pii`
 - **Response:** `{ text, words[{text, confidence}], confidence, llm_response, llm_error, audio_duration_ms, session_id, request_time_ms, sync_time_ms, auth_time_ms }`. `text` is always the verbatim transcript; the rewrite is in `llm_response`. **No word timestamps**
 - **The rewrite is best-effort:** a failed rewrite is still `200` with `llm_response: null` and `llm_error: "timeout"` (5s internal deadline) or `"error"`. **Fall back to `text`; never treat a non-null `llm_error` as a failed request.** SDKs expose this as `final_text`
 - **Upload while recording:** the body streams, so open the request when the user starts speaking and push PCM frames as captured (config first; don't go silent mid-body; a chunked body can't be replayed — keep audio in memory to retry)
 - **Pre-warming:** `GET https://dictation.assemblyai.com/warm` (unauthenticated, `200 {"warm":"toasty"}`; `/v1/warm` also works) — same client and same host as the transcription, shortly before it
-- **Errors:** two shapes — `{status, title, detail}` for most, `{error, error_code}` only for request-parsing failures; read `detail` then fall back to `error`. 429/502/503/504 transient; 400/413/415 fix the request; 401 fix the key. Client timeout 90s
+- **Errors:** two shapes — `{status, title, detail}` and `{error, error_code}` (malformed requests, 413 on `/live`, 502/503/504); read `detail` then fall back to `error`. 429/502/503/504 transient; 400/415 fix the request; 413 `audio_too_large` from `/live` → send the recording to `/v1/transcribe`; 401 fix the key. Client timeout 90s
 - **SDKs:** `DictationTranscriber` (Python **≥1.5.2**, `assemblyai.dictation.v1`; install the latest) and `client.dictation` (Node **≥4.40.0**; install the latest), both from Sept 11, 2026. Check the installed version before using the SDK path in an existing project; on an older SDK, call the endpoint over HTTP. See `references/dictation.md`
 
 ```bash
@@ -298,9 +298,9 @@ See `references/voice-agents.md` for setup code, and start from the reference ag
 | Uploading to `/v2/upload` with `-d`/`--data` or a JSON body | Use `--data-binary @file` (raw bytes). `-d`/JSON returns a valid `upload_url` but transcription later fails with `Transcoding failed. File type application/json` |
 | Using Ruby/Java/Go/C# SDKs | **Discontinued.** Use Python, JS/TS, or raw API |
 | `word_boost` anywhere | Use `keyterms_prompt` instead — on the async REST API *and* now the Sync STT API, which renamed its `word_boost` config param to `keyterms_prompt` in July 2026 (legacy aliases `word_boost`/`keyterms` still accepted on Sync and Dictation — but send only one of the three or Dictation returns 400) |
-| Using Sync STT or the async API for dictation cleanup | The **Dictation API** (`dictation.assemblyai.com/v1/transcribe/live`) returns the verbatim transcript **and** an LLM-cleaned rewrite in one call — don't transcribe with Sync STT and then bolt on a separate LLM Gateway call for filler removal / reformatting of a ≤120s utterance |
+| Using Sync STT or the async API for dictation cleanup | The **Dictation API** (`dictation.assemblyai.com/v1/transcribe/live`) returns the verbatim transcript **and** an LLM-cleaned rewrite in one call — don't transcribe with Sync STT and then bolt on a separate LLM Gateway call for filler removal / reformatting |
 | Dictation `audio` part before `config`, or no `config` part | `config` (JSON, `{}` for defaults) must be the **first** multipart part; the server can't start without it → `400 bad_request` |
-| Sending MP3/M4A/FLAC/OGG/WebM to Dictation | `415` — Dictation decodes incrementally and only accepts `audio/wav` or `audio/pcm` (16-bit). Decode first |
+| Sending MP3/M4A/FLAC/OGG/WebM, or more than 120s, to Dictation's `/v1/transcribe/live` | `415` / `413` — that endpoint decodes as audio arrives. Post the finished file to `/v1/transcribe` on the same host (≤20 min); no decoding needed |
 | Treating Dictation `llm_error` as a failed request | The rewrite is best-effort — a `200` with `llm_response: null` and `llm_error: "timeout"`/`"error"` still carries the verbatim `text`. Fall back to `text` (SDK: `final_text`) |
 | Dictation `language_codes: "es"` (string) or `language_code` | It's always a **list**: `language_codes: ["es"]` |
 | Passing `model`, `timestamps`, `conversation_context`, `speaker_labels`, or `redact_pii` in Dictation `config` | Unknown fields → `400`. Dictation's config is exactly `sample_rate`, `channels`, `language_codes`, `stt_prompt`, `keyterms_prompt`, `llm_instruction` |

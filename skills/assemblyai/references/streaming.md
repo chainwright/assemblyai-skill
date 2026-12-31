@@ -37,7 +37,7 @@ Everything below marked **U3.6/3.5 Pro** works identically on `universal-3-6-pro
 | `max_speakers` | Integer 1–10. A **hard cap** (strict limit, not a hint) on speaker labels — once reached, additional speakers are merged into the closest existing label rather than given a new one. Give a little headroom above the expected count; setting it too high causes over-splitting. Only used when `speaker_labels` is enabled. |
 | `domain` | Set to `"medical-v1"` to enable Medical Mode (improves accuracy for medical terminology). Supported models: all streaming models. Supported languages: en, es, de, fr. |
 | `redact_pii` | Enable real-time PII redaction. Default `false`. Only applies to **final turns**. See Streaming PII Redaction below. |
-| `redact_pii_policies` | PII entity types to redact. Pass a comma-separated string (e.g. `person_name,phone_number`) over the raw WebSocket or an array via the SDK. Default: all. |
+| `redact_pii_policies` | PII entity types to redact. Pass a JSON-encoded array (e.g. `["person_name","phone_number"]`, percent-encoded in the URL) over the raw WebSocket or a list/array via the SDK. A comma-separated string is rejected with `3006`. Default: all. |
 | `redact_pii_sub` | Replacement scheme: `hash` (default — replaces with `#` chars) or `entity_name` (replaces with `[ENTITY_TYPE]`). |
 | `include_partial_turns` | Whether to include partial (non-final) turns. Defaults to `true` normally, but **`false` automatically** when `redact_pii` is `true` so unredacted text never reaches the client. |
 | `filter_profanity` | Filter profanity from transcripts (replaces with `***`). Default `false`. |
@@ -237,7 +237,7 @@ Real-time PII redaction in streaming sessions. Detected PII is replaced in **fin
 Example connection URL:
 
 ```
-wss://streaming.assemblyai.com/v3/ws?speech_model=universal-3-6-pro&sample_rate=16000&redact_pii=true&redact_pii_policies=person_name,phone_number,email_address&redact_pii_sub=entity_name
+wss://streaming.assemblyai.com/v3/ws?speech_model=universal-3-6-pro&sample_rate=16000&redact_pii=true&redact_pii_policies=%5B%22person_name%22,%22phone_number%22,%22email_address%22%5D&redact_pii_sub=entity_name
 ```
 
 Example output with `entity_name` substitution:
@@ -368,10 +368,9 @@ The webhook fires **once** after the session ends, delivering all finalized turn
 |------|---------|
 | **3005** | Session cancelled (server error) |
 | **3006** | Invalid message type, invalid JSON/message, **or** session terminated due to inactivity (the `inactivity_timeout` you configured elapsed with no audio/messages — send `KeepAlive` to reset the timer) |
-| **3007** | Input duration violation — audio chunks must be 50ms–1000ms, or audio was sent faster than real-time. Usually caused by replaying a pre-recorded file without pacing: send ~100ms chunks (`frames_per_chunk = sample_rate * 0.1`) at wall-clock pace |
+| **3007** | Input duration violation — audio chunks must be 20ms–1000ms (50–100ms recommended), or audio was sent faster than real-time. Usually caused by replaying a pre-recorded file without pacing: send ~100ms chunks (`frames_per_chunk = sample_rate * 0.1`) at wall-clock pace |
 | **3008** | Session expired — 3-hour maximum reached or temporary token expired |
-| **3009** | Too many concurrent sessions |
-| **1008** | Missing authorization or account issue (insufficient balance, account disabled, etc.) |
+| **1008** | Missing authorization or account issue (insufficient balance, account disabled, etc.), **or** `Too many concurrent sessions`, which counts new sessions per minute. Retry with backoff only on that text |
 | **1009** | A single WebSocket message exceeded the server's **128 KB** read limit — chunk your audio smaller |
 | **1011** | Internal error — an unexpected server-side error while *establishing* the connection (e.g. during auth). Retry; if it persists, contact support |
 | **1000 / 1006** | Normal/abnormal closure — these arrive **without** an `Error` message frame, so `on_error` never fires; put cleanup/reconnect logic in `on_close` |
@@ -381,7 +380,7 @@ The webhook fires **once** after the session ends, delivering all finalized turn
 ## Session Limits
 
 - **Maximum session duration:** 3 hours
-- **Audio chunk size:** Must be between 50ms and 1000ms
+- **Audio chunk size:** Must be between 20ms and 1000ms (50–100ms recommended)
 - **Pacing:** Audio cannot be sent faster than real-time
 
 ---
